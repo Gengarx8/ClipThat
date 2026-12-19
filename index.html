@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Clip That</title>
+<meta name="claude:search" content="Clip That: Web-App, die Mikrofon-Ton (und am PC den Bildschirm) dauernd im Puffer hält und bei dem Sprachbefehl „yo clip that“ die letzten Sekunden als Clip speichert. Die Clip-Länge ist einstellbar. Ähnlich wie Instant Replay oder der OBS Replay Buffer.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#f5f5f7;--card:#fff;--tx:#16161d;--mut:#6b6b78;--acc:#e53935;--bd:#dcdce2;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0f0f14;--card:#1a1a22;--tx:#f0f0f5;--mut:#9a9aa8;--bd:#2c2c38;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0f0f14;--card:#1a1a22;--tx:#f0f0f5;--mut:#9a9aa8;--bd:#2c2c38;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.4 system-ui,sans-serif;padding:16px;max-width:560px;margin-inline:auto}
+h1{font-size:22px;margin:8px 0 12px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:14px;margin-bottom:12px}
+label.row{display:flex;justify-content:space-between;align-items:center;padding:8px 0;gap:10px}
+label.row small{display:block;color:var(--mut)}
+input[type=checkbox]{width:24px;height:24px;accent-color:var(--acc)}
+input[type=range]{width:100%;accent-color:var(--acc)}
+button{font:inherit;border:0;border-radius:12px;padding:14px;width:100%;background:var(--acc);color:#fff;font-weight:600;margin-top:8px}
+button.alt{background:var(--card);color:var(--tx);border:1px solid var(--bd)}
+button:disabled{opacity:.4}
+.lvl{height:8px;background:var(--bd);border-radius:4px;overflow:hidden;margin-top:8px}
+.lvl i{display:block;height:100%;width:0;background:var(--acc)}
+.mut{color:var(--mut);font-size:14px}
+.clip{border-top:1px solid var(--bd);padding-top:10px;margin-top:10px}
+.clip audio,.clip video{width:100%;margin-top:6px}
+.clip button{padding:10px;margin-top:6px}
+</style>
+</head>
+<body>
+<h1>● Clip That</h1>
+
+<div class="card">
+  <label class="row"><span>Mikro<small>Ton von dir</small></span><input type="checkbox" id="mic" checked></label>
+  <label class="row"><span>Bildschirm<small id="scrNote">nur am PC möglich</small></span><input type="checkbox" id="scr"></label>
+  <label class="row"><span>Ton vom Tab / Bildschirm<small>nur mit Bildschirm am PC</small></span><input type="checkbox" id="tab"></label>
+  <div style="margin-top:8px"><span id="durLabel"></span></div>
+  <input type="range" id="dur" min="10" max="300" step="5">
+</div>
+
+<div class="card">
+  <b>1. Mikro-Zugriff</b>
+  <div class="mut" id="micState" style="margin-top:6px">Noch nicht gefragt.</div>
+  <button id="micBtn" class="alt">Mikro erlauben</button>
+</div>
+
+<div class="card">
+  <b>2. Aufnahme</b>
+  <div id="status" style="margin-top:6px">Aus</div>
+  <div class="lvl"><i id="lvl"></i></div>
+  <div class="mut" id="voice" style="margin-top:8px"></div>
+  <div class="mut" id="heard"></div>
+  <button id="go">Aufnahme starten</button>
+  <button id="clipBtn" class="alt" disabled>Jetzt clippen</button>
+</div>
+
+<div class="card"><b>Clips</b><div id="clips" class="mut">Noch keine.</div></div>
+<p class="mut">Sag „yo clip that“. Die Seite muss offen bleiben (Bildschirm an), sonst stoppt Chrome die Aufnahme.</p>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+};
+let dur = store.get('dur', 90);
+let S = { running: false, mime: '' };
+let chunks = [];
+let last = 0, n = 0;
+
+function fmt(s) { return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
+function say(t) { $('status').textContent = t; }
+
+$('dur').value = dur;
+$('durLabel').textContent = 'Clip-Länge: ' + fmt(dur) + ' min';
+$('dur').oninput = e => {
+  dur = +e.target.value;
+  store.set('dur', dur);
+  $('durLabel').textContent = 'Clip-Länge: ' + fmt(dur) + ' min';
+};
+if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+  $('scr').disabled = true; $('tab').disabled = true;
+  $('scrNote').textContent = 'auf diesem Gerät nicht möglich';
+}
+
+async function start() {
+  try {
+    const useMic = $('mic').checked, useScr = $('scr').checked;
+    if (!useMic && !useScr) { say('Schalte Mikro oder Bildschirm ein.'); return; }
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+    const mix = ctx.createGain();
+    const gate = ctx.createGain(); gate.gain.value = 0; // erste Sekunde stumm (Datei-Kopf)
+    const dest = ctx.createMediaStreamDestination();
+    const an = ctx.createAnalyser(); an.fftSize = 256;
+    mix.connect(an); mix.connect(gate); gate.connect(dest);
+    const streams = []; let vtracks = [];
+    if (useMic) {
+      const m = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      streams.push(m); ctx.createMediaStreamSource(m).connect(mix);
+    }
+    if (useScr) {
+      const d = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: $('tab').checked });
+      streams.push(d); vtracks = d.getVideoTracks();
+      if (d.getAudioTracks().length) ctx.createMediaStreamSource(new MediaStream(d.getAudioTracks())).connect(mix);
+      vtracks[0].onended = () => stop();
+    }
+    const isVideo = vtracks.length > 0;
+    const cands = isVideo ? ['video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'] : ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+    const mime = window.MediaRecorder ? cands.find(c => MediaRecorder.isTypeSupported(c)) : null;
+    if (!window.MediaRecorder) throw new Error('MediaRecorder fehlt in diesem Browser');
+    const opts = mime ? { mimeType: mime } : {};
+    if (isVideo) opts.videoBitsPerSecond = 2500000;
+    const rec = new MediaRecorder(new MediaStream([...dest.stream.getAudioTracks(), ...vtracks]), opts);
+    S.mime = (rec.mimeType || mime || 'audio/webm').split(';')[0];
+    chunks = [];
+    rec.ondataavailable = e => {
+      if (!e.data.size) return;
+      chunks.push(e.data);
+      while (chunks.length > dur + 3) chunks.splice(1, 1); // Kopf (chunks[0]) bleibt
+    };
+    rec.start(1000);
+    setTimeout(() => { gate.gain.value = 1; }, 1100);
+    try { S.wl = await navigator.wakeLock.request('screen'); } catch (e) {}
+    Object.assign(S, { running: true, ctx, rec, streams, an, isVideo });
+    $('go').textContent = 'Aufnahme stoppen';
+    $('clipBtn').disabled = false;
+    say('● Nimmt auf (Puffer ' + fmt(dur) + ' min)');
+    meter();
+    try { listen(); } catch (e) { $('voice').textContent = 'Sprachbefehl-Fehler: ' + e; }
+  } catch (e) {
+    stop(true);
+    say('Start fehlgeschlagen: ' + (e && (e.name ? e.name + ' – ' : '')) + (e && e.message ? e.message : e));
+  }
+}
+
+function stop(keep) {
+  S.running = false;
+  try { S.sr && S.sr.abort(); } catch (e) {}
+  try { S.rec && S.rec.state !== 'inactive' && S.rec.stop(); } catch (e) {}
+  (S.streams || []).forEach(s => s.getTracks().forEach(t => t.stop()));
+  try { S.ctx && S.ctx.close(); } catch (e) {}
+  try { S.wl && S.wl.release(); } catch (e) {}
+  S.streams = []; S.rec = null;
+  $('go').textContent = 'Aufnahme starten';
+  $('clipBtn').disabled = true;
+  $('lvl').style.width = '0';
+  if (!keep) say('Aus');
+}
+
+function meter() {
+  if (!S.running) return;
+  const a = new Uint8Array(S.an.fftSize);
+  S.an.getByteTimeDomainData(a);
+  let m = 0; for (const v of a) m = Math.max(m, Math.abs(v - 128));
+  $('lvl').style.width = Math.min(100, m * 1.6) + '%';
+  requestAnimationFrame(meter);
+}
+
+function listen() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { $('voice').textContent = 'Sprachbefehl hier nicht möglich – nutze den Knopf.'; return; }
+  const r = new SR();
+  r.continuous = true; r.interimResults = true; r.lang = 'en-US';
+  r.onresult = e => {
+    let t = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) t += e.results[i][0].transcript + ' ';
+    $('heard').textContent = 'Gehört: ' + t;
+    if (/clip\s*(that|dat|it)/i.test(t)) { clip(); try { r.abort(); } catch (x) {} }
+  };
+  r.onend = () => { if (S.running) { try { r.start(); } catch (x) {} } };
+  r.onerror = e => { $('voice').textContent = 'Spracherkennung: ' + e.error; };
+  try { r.start(); S.sr = r; $('voice').textContent = 'Höre auf „yo clip that“ …'; } catch (e) {}
+}
+
+function clip() {
+  const now = Date.now();
+  if (!S.running || now - last < 5000) return;
+  const tail = chunks.slice(1).slice(-dur);
+  if (!tail.length) { say('Noch nichts im Puffer'); return; }
+  last = now;
+  const blob = new Blob([chunks[0], ...tail], { type: S.mime });
+  if (navigator.vibrate) navigator.vibrate(150);
+  addClip(blob);
+}
+
+function addClip(blob) {
+  n++;
+  const url = URL.createObjectURL(blob);
+  const name = 'clip-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + (S.mime.includes('mp4') ? '.mp4' : '.webm');
+  const box = document.createElement('div'); box.className = 'clip';
+  const title = document.createElement('div'); title.textContent = 'Clip ' + n + ' · ' + Math.round(blob.size / 1024) + ' KB';
+  const media = document.createElement(S.isVideo ? 'video' : 'audio'); media.controls = true; media.src = url;
+  const btn = document.createElement('button'); btn.textContent = 'Speichern'; btn.className = 'alt';
+  btn.onclick = () => {
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    btn.textContent = 'Gespeichert \u2713 (Ordner Downloads)';
+  };
+  box.append(title, media, btn);
+  const list = $('clips');
+  if (n === 1) list.textContent = '';
+  list.prepend(box);
+  say('● Clip ' + n + ' gespeichert');
+}
+
+async function askMic() {
+  const out = $('micState');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    out.textContent = 'Dieser Browser erlaubt hier keinen Mikro-Zugriff. Öffne die Seite direkt in Chrome.';
+    return;
+  }
+  out.textContent = 'Frage nach Mikro-Zugriff …';
+  try {
+    const m = await navigator.mediaDevices.getUserMedia({ audio: true });
+    m.getTracks().forEach(t => t.stop());
+    out.textContent = 'Mikro erlaubt ✓';
+  } catch (e) {
+    const nm = (e && e.name) || 'Fehler';
+    out.textContent = nm === 'NotAllowedError'
+      ? 'Mikro blockiert. Tippe in der Adresszeile auf das Schloss, dann Berechtigungen, Mikrofon, Erlauben. Danach Seite neu laden.'
+      : 'Mikro-Fehler: ' + nm + ' – ' + ((e && e.message) || '');
+  }
+}
+$('micBtn').onclick = askMic;
+try {
+  navigator.permissions.query({ name: 'microphone' }).then(p => {
+    const show = () => { if (p.state === 'granted') $('micState').textContent = 'Mikro erlaubt ✓'; else if (p.state === 'denied') $('micState').textContent = 'Mikro blockiert – tippe auf „Mikro erlauben“ für Hilfe.'; };
+    show(); p.onchange = show;
+  }).catch(() => {});
+} catch (e) {}
+
+$('go').onclick = () => (S.running ? stop() : start());
+$('clipBtn').onclick = () => { last = 0; clip(); };
+</script>
+</body>
+</html>
